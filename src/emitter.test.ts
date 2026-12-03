@@ -113,7 +113,9 @@ describe("a lesson view, end to end", () => {
 
 describe("opened links", () => {
   async function links(urls: string[]) {
-    const { emitter, sent } = setup();
+    // Fixed ids: a random id can contain a fragment this test forbids ("6140", "abc123").
+    let n = 0;
+    const { emitter, sent } = setup({ uuid: () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}` });
     emitter.startView(lesson);
     for (const url of urls) emitter.openedLink(url);
     await emitter.flush();
