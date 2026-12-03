@@ -229,17 +229,31 @@ export function bandResultCount(count: number): ResultBand {
   return n === 0 ? "0" : n <= 5 ? "1-5" : "6+";
 }
 
+/** An at sign in any of its forms: `@`, full-width `＠` (U+FF20), small `﹫` (U+FE6B). */
+const AT_SIGN = /[@＠﹫]/;
+/** Six or more digits, any script's, allowing one space, dot or hyphen between each. */
+const DIGIT_RUN = /\p{Nd}(?:[ .\-]?\p{Nd}){5,}/u;
+
 /**
- * Whether the words may be recorded at all: not if they contain an `@` (an
- * email address or handle) or a run of six or more digits (a student, phone
- * or card number). The store drops the same words. Checked on the words as
- * given, before any cut, which never lets through what the store would drop:
- * a cut or a control character replaced by a space cannot make a run. Any
- * script's digits count, and a full-width `＠`, so this may drop a little more
- * than the store; never less.
+ * Whether the words may be recorded at all: not if they contain an at sign
+ * (an email address or handle) or six or more digits in a row, allowing one
+ * space, dot or hyphen between each (a student, phone or card number, written
+ * `0412 345 678` or `12.34.56` as readily as run together).
+ *
+ * The words are checked after NFKC normalisation (so full-width and other
+ * compatibility forms of digits and at signs count), with control characters
+ * turned to spaces and every run of whitespace taken as one space (so a tab or
+ * a double space cannot split a number in two). They are checked before any
+ * cut, so a cut cannot hide a run.
+ *
+ * This is the first filter, not the only one. The store checks what it
+ * receives with its own rule and is the backstop: it may drop words this lets
+ * through. Do not read this as a promise that the two always agree.
  */
 export function searchTextRecordable(query: string): boolean {
-  return !/[@\uFF20]/.test(query) && !/\p{Nd}{6,}/u.test(query);
+  if (AT_SIGN.test(query)) return false;
+  const seen = query.normalize("NFKC").replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ");
+  return !AT_SIGN.test(seen) && !DIGIT_RUN.test(seen);
 }
 
 /**

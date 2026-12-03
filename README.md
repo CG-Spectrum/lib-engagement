@@ -362,10 +362,17 @@ does it the same way. It sends nothing.
 The payload is `query` and `result_band`, and nothing else:
 
 - **`query`**: the words, cut to 200 characters, control characters replaced
-  by spaces. **Left out entirely** when the words contain an `@` or a run of
-  six or more digits (an email address, a student, phone or card number). The
-  store drops the same words; this drops them before they leave the service.
-  The event is still sent, so the search is still counted.
+  by spaces. **Left out entirely** when the words contain an at sign (`@`,
+  `＠` or `﹫`) or six or more digits in a row, allowing one space, dot or
+  hyphen between each (an email address, a student, phone or card number,
+  run together or written `0412 345 678`). The check runs on the NFKC form of
+  the words, with control characters as spaces and any run of whitespace as
+  one space, and before the cut. The event is still sent, so the search is
+  still counted.
+
+  This is the first filter, so the words never leave the service. **The store
+  is the backstop**: it checks what it receives with its own rule and may drop
+  words this lets through. Do not rely on the two agreeing exactly.
 - **`result_band`**: the number of results as `"0"`, `"1-5"` or `"6+"`
   (`bandResultCount`). Never the exact count.
 - **No length.** `query_length` is gone.

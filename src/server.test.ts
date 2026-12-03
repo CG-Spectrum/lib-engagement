@@ -40,6 +40,12 @@ describe("buildSearchedEvent (for a service, never the browser)", () => {
       "jane.smith@example.com", "@mentor", "email me at x@y", "full width ＠ sign",
       "student 123456", "0412345678", "id12345678x", "card 4111111111111111", "٠١٢٣٤٥ arabic-indic digits",
       `${"a".repeat(198)}1234567`, // the run is past the cut: dropped all the same
+      // one space, dot or hyphen between digits still makes a run
+      "call 0412 345 678", "dob 12.34.56", "12-34-56", "1920 1080",
+      // a whitespace run, a tab or a control character is taken as one space
+      "12  34  56", "123\t456", "123\u0000456", "123\n456",
+      // NFKC forms: full-width digits, and the small at sign
+      "full width １２３４５６", "small ﹫ sign", "mixed １２3 4５6",
     ];
     for (const query of dropped) {
       expect(searchTextRecordable(query)).toBe(false);
@@ -47,7 +53,7 @@ describe("buildSearchedEvent (for a service, never the browser)", () => {
       expect(e.payload).toEqual({ result_band: "1-5" });
       expect(JSON.stringify(e)).not.toContain(query.slice(0, 8));
     }
-    const kept = ["maya 2025 rigging", "12345 polygons", "1920 1080", "frame 00012 to 99999", "c4d r21", "123\u0000456"]; // a control character breaks a run, before the cut and after
+    const kept = ["maya 2025 rigging", "12345 polygons", "frame 00012 to 99999", "c4d r21", "123 / 456", "123, 456", "12345 x 6"];
     for (const query of kept) {
       expect(searchTextRecordable(query)).toBe(true);
       expect(buildSearchedEvent({ query, resultCount: 0 }).payload.query).toBe(capSearchText(query));
