@@ -19,6 +19,12 @@ export type PlayerEvent =
   /** A jump finished. `from` is where it left, when the player knows. */
   | { type: "seeked"; position: number; from?: number }
   | { type: "rate"; rate: number }
+  /**
+   * Playback stopped without the person stopping it: the player was removed
+   * from the page or its video replaced. Closes the open segment and sends no
+   * verb, since nobody pressed pause.
+   */
+  | { type: "stopped"; position: number }
   /** Where the player is when tracking starts. Emits nothing unless it is already playing. */
   | { type: "state"; position: number; rate: number; playing: boolean };
 
@@ -173,6 +179,7 @@ export function createVideoTracker(options: VideoTrackerOptions): VideoTracker {
         case "time": return time(event.position);
         case "seeked": return seeked(event.position, event.from);
         case "rate": return setRate(event.rate);
+        case "stopped": return stopPlaying(event.position, null);
         case "state":
           if (Number.isFinite(event.rate) && event.rate > 0 && segFrom === null) rate = event.rate;
           if (event.playing) startPlaying(event.position, false);

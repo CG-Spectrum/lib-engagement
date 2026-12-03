@@ -169,6 +169,18 @@ describe("video tracker", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("stopped closes the segment with no verb, since nobody pressed pause", () => {
+    const { out, playing, tracker } = setup();
+    tracker.handle({ type: "play", position: 0 });
+    run(tracker, 0, 6);
+    tracker.handle({ type: "stopped", position: 6 });
+    expect(out.slice(1)).toEqual([["video_segment", { from: 0, to: 6, rate: 1 }]]);
+    expect(playing).toEqual([true, false]);
+    tracker.handle({ type: "stopped", position: 6 }); // when not playing, nothing
+    expect(out).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("picks up a player that is already playing, without a played event", () => {
     const { out, tracker } = setup();
     tracker.handle({ type: "state", position: 40, rate: 1.5, playing: true });
