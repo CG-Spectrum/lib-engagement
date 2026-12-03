@@ -16,7 +16,7 @@ Public, installed from a release tag, like `@cgsi/session`. No registry and no
 token. In the app's `package.json`:
 
 ```
-"@cgsi/engagement": "https://github.com/CG-Spectrum/lib-engagement/archive/refs/tags/v0.3.0.tar.gz"
+"@cgsi/engagement": "https://github.com/CG-Spectrum/lib-engagement/archive/refs/tags/v0.4.0.tar.gz"
 ```
 
 - Always a **tag**, never a branch. Commit the lockfile: it holds the
@@ -355,9 +355,27 @@ tested in a real page on a real embed before any report relies on video data.
 `searched` carries the words searched, and **only a service may record it**:
 a browser cannot send the verb. So the emitter has no search call. The service
 that runs the search writes the event itself. `buildSearchedEvent` in
-`@cgsi/engagement/server` builds that event to the contract (words cut to 200
-characters, control characters replaced, the full length kept beside them) so
-every service does it the same way. It sends nothing.
+`@cgsi/engagement/server` builds that event to the contract so every service
+does it the same way. It sends nothing.
+
+The payload is `query` and `result_band`, and nothing else:
+
+- **`query`**: the words, cut to 200 characters, control characters replaced
+  by spaces. **Left out entirely** when the words contain an `@` or a run of
+  six or more digits (an email address, a student, phone or card number). The
+  store drops the same words; this drops them before they leave the service.
+  The event is still sent, so the search is still counted.
+- **`result_band`**: the number of results as `"0"`, `"1-5"` or `"6+"`
+  (`bandResultCount`). Never the exact count.
+- **No length.** `query_length` is gone.
+
+Why: the store keeps the words apart from the person's event, and that only
+holds if the event carries nothing that fingerprints the words. An exact
+length and an exact result count, on the same day and object, could match a
+row of words back to its event and so to the person.
+
+⚠️ **The store must agree.** A store that still requires `query_length` and an
+integer `result_count` refuses these events. Deploy the store's change first.
 
 ## Off switches
 

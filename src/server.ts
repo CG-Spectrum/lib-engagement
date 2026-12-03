@@ -190,6 +190,14 @@ export async function forwardEvents(request: Request, options: ForwardOptions): 
 //
 // ⛔ Search words are the one place the record holds what a student wrote.
 // They belong to the detailed trail and are never copied into a summary.
+//
+// The store keeps the words apart from the event, and the aim is that a row of
+// words cannot be matched back to the person's event. So the event carries
+// nothing that fingerprints the words: no length, and the result count only
+// as a coarse band ("0", "1-5", "6+"). And words that look like they hold an
+// identifier (an `@`, or a run of six or more digits: an email address, a
+// student or phone number) are not recorded at all. The event still says a
+// search happened.
 
 export interface SearchedInput {
   /** The words searched. */
@@ -207,8 +215,31 @@ export interface SearchedEvent {
   occurred_at: string;
   verb: "searched";
   view_id?: string;
-  payload: { query: string; query_length: number; result_count: number };
+  /** `query` is absent when the words look like they hold an identifier. */
+  payload: { query?: string; result_band: ResultBand };
   contract_version: string;
+}
+
+/** The result count, banded so that it cannot single out one search. */
+export const RESULT_BANDS = ["0", "1-5", "6+"] as const;
+export type ResultBand = (typeof RESULT_BANDS)[number];
+
+export function bandResultCount(count: number): ResultBand {
+  const n = Math.max(0, Math.trunc(Number(count) || 0));
+  return n === 0 ? "0" : n <= 5 ? "1-5" : "6+";
+}
+
+/**
+ * Whether the words may be recorded at all: not if they contain an `@` (an
+ * email address or handle) or a run of six or more digits (a student, phone
+ * or card number). The store drops the same words. Checked on the words as
+ * given, before any cut, which never lets through what the store would drop:
+ * a cut or a control character replaced by a space cannot make a run. Any
+ * script's digits count, and a full-width `＠`, so this may drop a little more
+ * than the store; never less.
+ */
+export function searchTextRecordable(query: string): boolean {
+  return !/[@\uFF20]/.test(query) && !/\p{Nd}{6,}/u.test(query);
 }
 
 /**
@@ -226,9 +257,8 @@ export function buildSearchedEvent(input: SearchedInput, uuid: () => string = ra
     occurred_at: new Date(input.occurredAt ?? Date.now()).toISOString(),
     verb: "searched",
     payload: {
-      query: capSearchText(query),
-      query_length: Array.from(query).length, // the full length, before the cut
-      result_count: Math.max(0, Math.trunc(Number(input.resultCount) || 0)),
+      ...(searchTextRecordable(query) ? { query: capSearchText(query) } : {}),
+      result_band: bandResultCount(input.resultCount),
     },
     contract_version: CONTRACT_VERSION,
   };

@@ -1,23 +1,57 @@
 import { describe, expect, it } from "vitest";
 import { UUID } from "./contract";
-import { buildSearchedEvent, capSearchText, forwardEvents } from "./server";
+import { RESULT_BANDS, bandResultCount, buildSearchedEvent, capSearchText, forwardEvents, searchTextRecordable } from "./server";
 import { VIEW } from "./testing";
 
 describe("buildSearchedEvent (for a service, never the browser)", () => {
-  it("carries the words, their full length and the result count", () => {
+  it("carries the words and a banded result count, and nothing else about them", () => {
     const e = buildSearchedEvent({ query: "how do I rig a quadruped", resultCount: 7, viewId: VIEW, occurredAt: Date.UTC(2026, 11, 2) });
     expect(e).toEqual({
       event_id: e.event_id, occurred_at: "2026-12-02T00:00:00.000Z", verb: "searched", view_id: VIEW,
-      payload: { query: "how do I rig a quadruped", query_length: 24, result_count: 7 }, contract_version: "1.0",
+      payload: { query: "how do I rig a quadruped", result_band: "6+" }, contract_version: "1.0",
     });
     expect(e.event_id).toMatch(UUID);
+    expect("query_length" in e.payload).toBe(false);
+    expect("result_count" in e.payload).toBe(false);
   });
 
-  it("cuts the words to 200 characters and keeps the true length", () => {
+  it("bands the result count into exactly three bands", () => {
+    expect(RESULT_BANDS).toEqual(["0", "1-5", "6+"]);
+    const cases: [number, string][] = [
+      [0, "0"], [1, "1-5"], [5, "1-5"], [5.9, "1-5"], [6, "6+"], [7, "6+"], [1_000_000, "6+"],
+      [-3, "0"], [Number.NaN, "0"], [Number.POSITIVE_INFINITY, "6+"],
+    ];
+    for (const [n, band] of cases) {
+      expect(bandResultCount(n)).toBe(band);
+      expect(buildSearchedEvent({ query: "uv unwrap", resultCount: n }).payload.result_band).toBe(band);
+    }
+    expect(bandResultCount("12" as never)).toBe("6+");
+  });
+
+  it("cuts the words to 200 characters, and says nothing of their length", () => {
     const e = buildSearchedEvent({ query: "é".repeat(450), resultCount: 0 });
-    expect(Array.from(e.payload.query)).toHaveLength(200);
-    expect(e.payload.query_length).toBe(450);
+    expect(Array.from(e.payload.query!)).toHaveLength(200);
+    expect(Object.keys(e.payload).sort()).toEqual(["query", "result_band"]);
     expect("view_id" in e).toBe(false);
+  });
+
+  it("does not record words with an @ or a run of six or more digits, but still records the search", () => {
+    const dropped = [
+      "jane.smith@example.com", "@mentor", "email me at x@y", "full width ＠ sign",
+      "student 123456", "0412345678", "id12345678x", "card 4111111111111111", "٠١٢٣٤٥ arabic-indic digits",
+      `${"a".repeat(198)}1234567`, // the run is past the cut: dropped all the same
+    ];
+    for (const query of dropped) {
+      expect(searchTextRecordable(query)).toBe(false);
+      const e = buildSearchedEvent({ query, resultCount: 3 });
+      expect(e.payload).toEqual({ result_band: "1-5" });
+      expect(JSON.stringify(e)).not.toContain(query.slice(0, 8));
+    }
+    const kept = ["maya 2025 rigging", "12345 polygons", "1920 1080", "frame 00012 to 99999", "c4d r21", "123\u0000456"]; // a control character breaks a run, before the cut and after
+    for (const query of kept) {
+      expect(searchTextRecordable(query)).toBe(true);
+      expect(buildSearchedEvent({ query, resultCount: 0 }).payload.query).toBe(capSearchText(query));
+    }
   });
 
   it("does not split a character in two at the cut", () => {
