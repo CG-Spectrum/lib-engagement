@@ -35,6 +35,10 @@ export function vimeoSource(player: VimeoPlayerLike): PlayerSource {
         ended: at("ended"),
         timeupdate: at("time"),
         seeked: at("seeked"),
+        // Waiting for data, and data again. The tracker stops counting a
+        // video that waits more than 10 seconds (see ./video).
+        bufferstart: () => send({ type: "buffering" }),
+        bufferend: () => send({ type: "buffered" }),
         playbackratechange: (data: { playbackRate?: unknown } | undefined) => {
           if (typeof data?.playbackRate === "number") send({ type: "rate", rate: data.playbackRate });
         },

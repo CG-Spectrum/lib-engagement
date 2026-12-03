@@ -6,6 +6,13 @@
 // 30 seconds, and its ends are always positions the PLAYER reported. The
 // 30-second timer only decides when to close; it never works out a position.
 // Watching the same range twice gives two segments: nothing is merged here.
+//
+// Buffering: a player waiting for data is still "playing" to the person, but
+// nothing is being watched. After `stallMs` (10 seconds) of waiting with no
+// progress, the open segment closes and the activity rule is told playback
+// stopped, with no verb. Playback counts again when the player says it has
+// data or the playhead moves on in the ordinary way. So a stalled video cannot
+// hold `playing` on: active time stays a lower bound.
 import type { Clock } from "./clock";
 import type { Verb } from "./contract";
 
@@ -19,6 +26,16 @@ export type PlayerEvent =
   /** A jump finished. `from` is where it left, when the player knows. */
   | { type: "seeked"; position: number; from?: number }
   | { type: "rate"; rate: number }
+  /** The player is waiting for data (HTML5 `waiting` or `stalled`, Vimeo `bufferstart`). */
+  | { type: "buffering" }
+  /** It has data again (HTML5 `playing`, Vimeo `bufferend`). */
+  | { type: "buffered" }
+  /**
+   * Playback stopped without the person stopping it: the player was removed
+   * from the page or its video replaced. Closes the open segment and sends no
+   * verb, since nobody pressed pause.
+   */
+  | { type: "stopped"; position: number }
   /** Where the player is when tracking starts. Emits nothing unless it is already playing. */
   | { type: "state"; position: number; rate: number; playing: boolean };
 
@@ -34,6 +51,8 @@ export interface VideoTrackerOptions {
   onPlayingChange?: (playing: boolean) => void;
   /** Default 30 seconds. */
   tickMs?: number;
+  /** How long a player may wait for data before it stops counting as playing. Default 10 seconds. */
+  stallMs?: number;
 }
 
 export interface VideoTracker {
@@ -59,8 +78,10 @@ const round = (n: number): number => Math.round(n * 100) / 100;
 export function createVideoTracker(options: VideoTrackerOptions): VideoTracker {
   const { emit, clock } = options;
   const tickMs = options.tickMs ?? 30_000;
+  const stallMs = options.stallMs ?? 10_000;
 
-  let playing = false;
+  let playing = false; // as the person sees it: pressed play and not yet paused or ended
+  let stalled = false; // playing, but waited too long for data: no segment, not active
   let suspended = false;
   let rate = 1;
   let pos = 0; // the last position the player reported
@@ -68,6 +89,7 @@ export function createVideoTracker(options: VideoTrackerOptions): VideoTracker {
   let segFrom: number | null = null;
   let jump: { from: number; at: number } | null = null;
   let timer: unknown;
+  let stallTimer: unknown;
 
   function setPos(position: number): void {
     pos = position;
@@ -100,15 +122,44 @@ export function createVideoTracker(options: VideoTrackerOptions): VideoTracker {
     open(pos > from ? pos : from);
   }
 
+  function clearStall(): void {
+    if (stallTimer !== undefined) clock.clearTimeout(stallTimer);
+    stallTimer = undefined;
+  }
+
+  /** The player is waiting for data: if it is still waiting after `stallMs`, stop counting. */
+  function buffering(): void {
+    if (!playing || stalled || stallTimer !== undefined) return;
+    stallTimer = clock.setTimeout(() => {
+      stallTimer = undefined;
+      if (!playing || stalled) return;
+      stalled = true;
+      close(pos); // at the last position the player reported: the seconds actually played
+      options.onPlayingChange?.(false);
+    }, stallMs);
+  }
+
+  /** Data again, or the playhead moved on: cancel a pending stall, or count again after one. */
+  function unstall(): void {
+    clearStall();
+    if (!stalled) return;
+    stalled = false;
+    if (!suspended) open(pos);
+    options.onPlayingChange?.(true);
+  }
+
   function stopPlaying(position: number, verb: Verb | null): void {
     if (!playing) return;
+    const wasStalled = stalled;
     playing = false;
+    stalled = false;
+    clearStall();
     close(position);
     setPos(position);
     // video_ended carries its position only; the others carry the rate too.
     if (verb === "video_ended") emit(verb, { position: round(position) });
     else if (verb) emit(verb, { position: round(position), rate });
-    options.onPlayingChange?.(false);
+    if (!wasStalled) options.onPlayingChange?.(false);
   }
 
   function startPlaying(position: number, announce: boolean): void {
@@ -133,7 +184,9 @@ export function createVideoTracker(options: VideoTrackerOptions): VideoTracker {
         open(position);
       }
     }
+    const progressed = playing && !jumped && position > pos;
     setPos(position);
+    if (progressed) unstall();
   }
 
   function seeked(to: number, from: number | undefined): void {
@@ -165,6 +218,8 @@ export function createVideoTracker(options: VideoTrackerOptions): VideoTracker {
 
   return {
     handle(event) {
+      if (event.type === "buffering") return buffering();
+      if (event.type === "buffered") return unstall();
       if (event.type !== "rate" && !Number.isFinite(event.position)) return;
       switch (event.type) {
         case "play": return startPlaying(event.position, true);
@@ -173,6 +228,7 @@ export function createVideoTracker(options: VideoTrackerOptions): VideoTracker {
         case "time": return time(event.position);
         case "seeked": return seeked(event.position, event.from);
         case "rate": return setRate(event.rate);
+        case "stopped": return stopPlaying(event.position, null);
         case "state":
           if (Number.isFinite(event.rate) && event.rate > 0 && segFrom === null) rate = event.rate;
           if (event.playing) startPlaying(event.position, false);
@@ -188,7 +244,7 @@ export function createVideoTracker(options: VideoTrackerOptions): VideoTracker {
     resume() {
       if (!suspended) return;
       suspended = false;
-      if (playing) open(pos);
+      if (playing && !stalled) open(pos);
     },
     checkpoint,
     stop() {

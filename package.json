@@ -1,6 +1,6 @@
 {
   "name": "@cgsi/engagement",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "SEE LICENSE IN LICENSE",
   "private": false,
   "type": "module",
@@ -9,6 +9,7 @@
     ".": "./src/index.ts",
     "./browser": "./src/browser.ts",
     "./vimeo": "./src/vimeo.ts",
+    "./html5": "./src/html5.ts",
     "./server": "./src/server.ts"
   },
   "files": [

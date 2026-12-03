@@ -5,7 +5,7 @@ The one engagement emitter for CGSI apps. Every screen that shows learning
 the CGSI records endpoint what a student opened, watched and completed. No app writes its own
 tracking.
 
-**Status: v0.2. Not installed in any app yet, and the endpoint behind it is off.**
+**Status: v0.3. Not installed in any app yet, and the endpoint behind it is off.**
 
 It has no runtime dependencies. It ships TypeScript source with no build step,
 like `@cgsi/session`: add it to `transpilePackages` in `next.config`.
@@ -16,7 +16,7 @@ Public, installed from a release tag, like `@cgsi/session`. No registry and no
 token. In the app's `package.json`:
 
 ```
-"@cgsi/engagement": "https://github.com/CG-Spectrum/lib-engagement/archive/refs/tags/v0.2.0.tar.gz"
+"@cgsi/engagement": "https://github.com/CG-Spectrum/lib-engagement/archive/refs/tags/v0.3.0.tar.gz"
 ```
 
 - Always a **tag**, never a branch. Commit the lockfile: it holds the
@@ -36,6 +36,7 @@ moved or deleted.
 import { createEmitter } from "@cgsi/engagement";
 import { bindBrowser, observeBlocks } from "@cgsi/engagement/browser";
 import { vimeoSource } from "@cgsi/engagement/vimeo";
+import { trackHtml5Video } from "@cgsi/engagement/html5";
 
 const emitter = createEmitter({
   path: "/api/engagement",       // a route on the app's OWN origin (see below)
@@ -50,13 +51,14 @@ emitter.startView({ kind: "lesson", ref: lesson.lineageId, version: lesson.versi
 const blocks = observeBlocks(emitter, document); // `reached`, from data attributes
 
 const video = emitter.trackVideo(vimeoSource(player), { ref: video.lineageId, version: video.version });
+const clip = trackHtml5Video(emitter, videoElement);  // a native <video>, named by its data-cgsi-video attribute
 
 emitter.blockCompleted(block.lineageId, "answered", block.version);
 emitter.interacted(block.lineageId, "tab_opened", block.version);
 emitter.openedLink(href);
 
 // when the lesson is left without the page closing (client-side navigation)
-video.stop(); blocks.disconnect(); emitter.endView();
+video.stop(); clip.stop(); blocks.disconnect(); emitter.endView();
 ```
 
 ```ts
@@ -105,6 +107,7 @@ by a path.
 | `bindBrowser(emitter)` | Attaches the listeners. Returns a function that removes them |
 | `observeBlocks(emitter, root)` | IntersectionObserver over `[data-cgsi-block]`. `rescan()` after adding blocks |
 | `vimeoSource(player)` | A Vimeo player as a player source |
+| `html5Source(element)`, `trackHtml5Video(emitter, element)` from `@cgsi/engagement/html5` | A native `<video>` as a player source; and the same, tracked against its `data-cgsi-video` lineage id |
 | `forwardEvents(request, { endpoint, allowedOrigin, getToken, onError })` from `@cgsi/engagement/server` | The app's route: checks the request is same-origin JSON, then forwards the batch with the server-held token. `allowedOrigin` is required |
 | `buildSearchedEvent(...)` from `@cgsi/engagement/server` | For a **service**, not the browser (see Search) |
 
@@ -244,11 +247,100 @@ It emits `video_played`, `video_paused`, `video_ended`, `video_seeked`, `video_r
   so a seek cannot stretch a segment across seconds that were skipped.
 - The end of a video is sent as `video_ended` at its last second, after the
   segment that reached it. A pause is `video_paused`.
+- **Buffering is capped.** A player waiting for data (HTML5 `waiting` or
+  `stalled`, Vimeo `bufferstart`) is still playing to the person, but nothing
+  is being watched. After 10 seconds of waiting with no progress the open
+  segment closes and the heartbeat stops saying `playing`, with no verb.
+  It counts again when the player has data (HTML5 `playing`, Vimeo
+  `bufferend`) or the playhead moves on. A pause during the wait is still
+  sent as `video_paused`. So a stalled video never inflates active time, and
+  active time from video stays a lower bound (up to 10 seconds per stall).
 - **A video playing in a hidden tab is not recorded** by default: the segment
   closes when the tab is hidden and a new one opens when it is seen again.
   `recordHiddenPlayback: true` keeps recording (a lecture listened to in a
   background tab). Which is right is a judgement about what "watched" means,
   and the owner has not ruled.
+
+**Reporting rule: whether a video was watched comes from segment coverage**,
+the union of `video_segment` ranges against the video's length, never from
+`video_ended` alone. A seek to the last second sends `video_ended`, and a
+`loop` video sends no `video_ended` at all (it is sent as a seek to 0, see
+below). Coverage is right for both.
+
+A source can also say a video **stopped** without anyone pressing pause (the
+player left the page, or its video was replaced). That closes the open segment
+and sends no verb.
+
+### HTML5 `<video>`
+
+```html
+<!-- data-cgsi-video is the video's lineage id, a UUID; anything else is not tracked -->
+<video src="..." data-cgsi-video="3f2b8c1e-7a4d-4e9b-9c61-2d5e8a0f4b17" data-cgsi-video-version="v2" controls></video>
+```
+
+```ts
+import { trackHtml5Video } from "@cgsi/engagement/html5";
+
+// every native player in the lesson, each against its own lineage id
+const clips = Array.from(document.querySelectorAll<HTMLVideoElement>("video[data-cgsi-video]"))
+  .map((element) => trackHtml5Video(emitter, element));
+
+// on leaving the lesson without the page closing
+clips.forEach((clip) => clip.stop());
+```
+
+`trackHtml5Video(emitter, element, { ref, version })` takes the ref from the
+options or, failing that, from `data-cgsi-video` and `data-cgsi-video-version`.
+**The ref must be a UUID** (the video's lineage id), the same check the
+emitter makes on every object ref; a version must have the shape the store
+accepts. With no valid ref it tracks nothing: a slug, a URL or a typo is not
+sent, not even to be refused. A ref passed in that is not valid is not
+replaced by the attribute. `html5Source(element)` is the bare source, for
+`emitter.trackVideo(html5Source(element), { ref })`, like `vimeoSource`.
+
+| The element fires | Sent to the tracker | Verb |
+|---|---|---|
+| `play` | `play` | `video_played` |
+| `pause` | `pause` | `video_paused` |
+| `pause` with `ended` true, or `ended` | `ended` | `video_ended`, once |
+| `timeupdate` | `time` | `video_segment`, when a segment closes |
+| `seeking` then `seeked` | `seeked`, from the position before `seeking` | `video_seeked` |
+| `ratechange` | `rate` | `video_rate` |
+
+- **The URL is never read.** Not `src`, `currentSrc`, `poster` or a `<source>`.
+  The video is named only by its lineage id. There is a test that fails if the
+  adapter touches any of them.
+- **Active time.** While it plays the heartbeat's `playing` flag is set,
+  exactly as for Vimeo, until it has waited 10 seconds for data (above). A hidden tab is handled by the emitter, the
+  same for both: the segment closes and no heartbeat is sent.
+- **Muted autoplay** (the `autoplay` attribute, muted or at volume 0) is not
+  counted by default: a muted loop playing beside the text is not watching.
+  It is counted from the moment the sound is turned on, **or from a play that
+  follows a pause**: someone who pauses a silent demo and plays it again has
+  chosen to watch it. The video running out (`pause` with `ended` true) is
+  not a pause. `countMutedAutoplay: true` counts it from the start.
+  - **Content rule:** instructional video is not published as muted autoplay.
+    Where a lesson does need it (a silent screen capture meant to play on
+    arrival), the host sets `countMutedAutoplay: true` for that video, not
+    for the page.
+  - Some mobile browsers pause a muted autoplay video scrolled out of view and
+    play it again when it comes back. That pause looks like a person's, so
+    such a video may be counted from its return.
+- **Taken out of the page.** The browser pauses it; that is sent as stopped,
+  not as a pause. A check every 5 seconds while playing (`watchMs`) catches a
+  removal that fires nothing, so a removed player cannot hold `playing` on.
+- **A new src** (or `load()`) closes what played against the old ref. A ref
+  read from `data-cgsi-video` is read again, so changing the src and the
+  attribute together carries on against the new one. A ref passed in named
+  the old video, so tracking stops: call `trackHtml5Video` again.
+- **Several videos** on a page are tracked apart, each against its own ref.
+  Active time counts while any of them plays.
+- A `loop` video going back to the start is sent as a seek to 0, not as an
+  end. Its completion comes from segment coverage (the reporting rule above),
+  never from `video_ended`.
+- Buffering: `waiting` and `stalled` are passed on as buffering, and a
+  `playing` that ends a wait as data again. The 10-second cap is the
+  tracker's, the same as for Vimeo.
 
 ### Vimeo
 
@@ -384,10 +476,11 @@ It is for tests only.
 - Any app using it, and any app's route.
 - `block_completed` by rule. The host calls it; no block type's rule is here.
 - Watching for blocks added after `observeBlocks` (call `rescan()`).
-- An HTML5 `<video>` source, or any player but Vimeo.
+- Any player but Vimeo and the native `<video>` element (no YouTube, no
+  HLS library's own events).
 - Keeping unsent events across a closed tab.
 - A check in a real browser. Everything is tested with fakes of the document,
-  window, IntersectionObserver and player.
+  window, IntersectionObserver, player and video element.
 
 ## Develop
 
