@@ -1,7 +1,7 @@
 {
   "name": "@cgsi/engagement",
   "version": "0.2.0",
-  "license": "UNLICENSED",
+  "license": "SEE LICENSE IN LICENSE",
   "private": false,
   "type": "module",
   "description": "The one engagement emitter for CGSI apps: tells the CGSI records endpoint what a student opened, watched and completed.",
