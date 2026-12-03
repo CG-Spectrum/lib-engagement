@@ -10,6 +10,7 @@
 // `data-cgsi-video` attributes. Never `src`, `currentSrc`, `poster`, a
 // `<source>` child or any other URL. The video is named by the lineage id the
 // host gives, as with Vimeo.
+import { OBJECT_VERSION, UUID } from "./contract";
 import type { Emitter, VideoHandle } from "./emitter";
 import type { PlayerEvent, PlayerSource } from "./video";
 
@@ -32,8 +33,9 @@ export interface Html5SourceOptions {
   /**
    * Count a video that started by itself with no sound (the `autoplay`
    * attribute, muted) as watched from the start. Default false: it counts
-   * from the moment it is unmuted. Pressing pause and play on a muted
-   * autoplay video does not count either; only sound does.
+   * from the moment it is unmuted, or from a play that follows a pause (the
+   * person stopped it and started it again, so they are watching, sound or
+   * not). Set it for an instructional video that is meant to autoplay muted.
    */
   countMutedAutoplay?: boolean;
   /**
@@ -46,6 +48,7 @@ export interface Html5SourceOptions {
 /** The media events listened for. */
 export const HTML5_EVENTS = [
   "play", "pause", "ended", "timeupdate", "seeking", "seeked", "ratechange", "volumechange", "emptied",
+  "waiting", "stalled", "playing",
 ] as const;
 
 export function html5Source(video: VideoElementLike, options: Html5SourceOptions = {}): PlayerSource {
@@ -56,6 +59,8 @@ export function html5Source(video: VideoElementLike, options: Html5SourceOptions
       let playing = false; // as last told to the listener
       let held = false; // muted autoplay: playing, but not counted
       let unmuted = false; // sound has been on since this video was loaded
+      let waiting = false; // told the tracker it is buffering, not yet that it has data
+      let pausedOnce = false; // paused since this video was loaded: a play after it was chosen
       let last = 0; // the last finite position the element gave
       let seekFrom: number | null = null;
       let watch: ReturnType<typeof setTimeout> | undefined;
@@ -70,8 +75,13 @@ export function html5Source(video: VideoElementLike, options: Html5SourceOptions
         return last;
       };
       const silent = (): boolean => video.muted || video.volume === 0;
-      const holdsAutoplay = (): boolean => options.countMutedAutoplay !== true && !unmuted && video.autoplay && silent();
+      const holdsAutoplay = (): boolean => options.countMutedAutoplay !== true && !unmuted && !pausedOnce && video.autoplay && silent();
 
+      function buffering(): void {
+        if (!playing) return;
+        waiting = true;
+        send({ type: "buffering" });
+      }
       function disarm(): void {
         if (watch !== undefined) clearTimeout(watch);
         watch = undefined;
@@ -93,6 +103,7 @@ export function html5Source(video: VideoElementLike, options: Html5SourceOptions
       /** Ends playback with no verb: the element left the page or its video was replaced. */
       function stopped(): void {
         held = false;
+        waiting = false;
         if (!playing) return;
         playing = false;
         disarm();
@@ -100,6 +111,7 @@ export function html5Source(video: VideoElementLike, options: Html5SourceOptions
       }
       function halt(type: "pause" | "ended"): void {
         held = false;
+        waiting = false;
         if (!playing) return;
         playing = false;
         disarm();
@@ -119,6 +131,7 @@ export function html5Source(video: VideoElementLike, options: Html5SourceOptions
         // already true at the `pause`, so that is sent as the end.
         pause() {
           if (!video.isConnected) return stopped(); // removed from the page: the browser paused it, nobody else
+          if (!video.ended) pausedOnce = true;
           halt(video.ended ? "ended" : "pause");
         },
         // An `ended` with no `pause` before it (older browsers) is the end too.
@@ -154,7 +167,18 @@ export function html5Source(video: VideoElementLike, options: Html5SourceOptions
         emptied() {
           stopped();
           unmuted = false;
+          pausedOnce = false;
           seekFrom = null;
+        },
+        // Waiting for data, and data again. The tracker decides when a wait
+        // is long enough to stop counting (./video). A held video is not
+        // counted anyway, so it says nothing.
+        waiting: () => buffering(),
+        stalled: () => buffering(),
+        playing() {
+          if (!waiting) return;
+          waiting = false;
+          if (playing) send({ type: "buffered" });
         },
       };
       for (const name of HTML5_EVENTS) video.addEventListener(name, handlers[name]);
@@ -195,7 +219,8 @@ export interface TrackHtml5VideoOptions extends Html5SourceOptions {
  * Tracks a `<video>` element through the emitter.
  *
  * The video is named by `options.ref`, or else by the element's
- * `data-cgsi-video` attribute. With neither, nothing is tracked.
+ * `data-cgsi-video` attribute. It must be a UUID (the video's lineage id).
+ * With no valid ref, or a version the store would refuse, nothing is tracked.
  *
  * When the element is reset (a new src, or `load()`), what played before is
  * closed against the old ref. A ref read from the attribute is then read again,
@@ -211,8 +236,12 @@ export function trackHtml5Video(emitter: Emitter, video: VideoElementLike, optio
 
   function start(): void {
     const ref = given ? options.ref : video.getAttribute(VIDEO_ATTR);
-    if (!ref) return;
+    // A lineage id is a UUID, as the emitter and the store require. Anything
+    // else (a slug, a URL, a typo) is not tracked at all, rather than sent and
+    // refused event by event.
+    if (typeof ref !== "string" || !UUID.test(ref)) return;
     const version = given ? options.version : video.getAttribute(VIDEO_VERSION_ATTR) ?? undefined;
+    if (version !== undefined && version !== "" && !OBJECT_VERSION.test(version)) return;
     handle = emitter.trackVideo(html5Source(video, options), { ref, ...(version ? { version } : {}) });
   }
   const onEmptied = (): void => {

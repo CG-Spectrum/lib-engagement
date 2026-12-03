@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { systemClock } from "./clock";
+import { systemClock, type Clock } from "./clock";
 import { createVideoTracker, type VideoTracker } from "./video";
 import { vimeoSource, type VimeoPlayerLike } from "./vimeo";
 
@@ -190,6 +190,117 @@ describe("video tracker", () => {
   });
 });
 
+describe("buffering", () => {
+  /** A hand-driven clock: no real or fake timers, so nothing here depends on the runtime's. */
+  function manualClock() {
+    let t = 0;
+    let next = 1;
+    const timers = new Map<number, { at: number; fn: () => void }>();
+    const clock: Clock = {
+      now: () => t,
+      mono: () => t,
+      setTimeout: (fn, ms) => { const id = next++; timers.set(id, { at: t + ms, fn }); return id; },
+      clearTimeout: (id) => { timers.delete(id as number); },
+    };
+    const advance = (ms: number): void => {
+      const end = t + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, x]) => x.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        t = due[1].at;
+        due[1].fn();
+      }
+      t = end;
+    };
+    return { clock, advance, pending: () => timers.size };
+  }
+  function setupManual() {
+    const { clock, advance, pending } = manualClock();
+    const out: [string, Record<string, unknown>][] = [];
+    const playing: boolean[] = [];
+    const tracker = createVideoTracker({ clock, emit: (verb, payload) => out.push([verb, payload]), onPlayingChange: (p) => playing.push(p) });
+    /** Plays on for `seconds` from `from`, the playhead reported four times a second. */
+    const play = (from: number, seconds: number): number => {
+      let position = from;
+      for (let i = 0; i < seconds * 4; i++) {
+        advance(250);
+        position += 0.25;
+        tracker.handle({ type: "time", position });
+      }
+      return position;
+    };
+    return { out, playing, tracker, advance, pending, play };
+  }
+
+  it("a video waiting more than 10 seconds stops counting, with no verb, and counts again when it has data", () => {
+    const { out, playing, tracker, advance, play } = setupManual();
+    tracker.handle({ type: "play", position: 0 });
+    play(0, 8);
+    tracker.handle({ type: "buffering" });
+    advance(9_999);
+    expect(playing).toEqual([true]); // not yet
+    advance(1);
+    expect(playing).toEqual([true, false]);
+    expect(out).toEqual([["video_played", { position: 0, rate: 1 }], ["video_segment", { from: 0, to: 8, rate: 1 }]]);
+    advance(10 * 60_000); // stuck for ten minutes: nothing more, and nothing says playing
+    expect(out).toHaveLength(2);
+    tracker.handle({ type: "buffered" });
+    expect(playing).toEqual([true, false, true]);
+    const end = play(8, 4);
+    tracker.handle({ type: "pause", position: end });
+    expect(out.slice(2)).toEqual([["video_segment", { from: 8, to: 12, rate: 1 }], ["video_paused", { position: 12, rate: 1 }]]);
+    expect(playing).toEqual([true, false, true, false]);
+  });
+
+  it("a short wait changes nothing", () => {
+    const { out, playing, tracker, advance, pending, play } = setupManual();
+    tracker.handle({ type: "play", position: 0 });
+    play(0, 4);
+    tracker.handle({ type: "buffering" });
+    advance(6_000);
+    tracker.handle({ type: "buffered" });
+    advance(15_000); // past where the stall would have fired, short of the 30-second checkpoint
+    expect(playing).toEqual([true]);
+    expect(out).toEqual([["video_played", { position: 0, rate: 1 }]]);
+    expect(pending()).toBe(1); // only the 30-second segment timer
+  });
+
+  it("the playhead moving on cancels a wait, and ends a stall", () => {
+    const { out, playing, tracker, advance, play } = setupManual();
+    tracker.handle({ type: "play", position: 0 });
+    play(0, 2);
+    tracker.handle({ type: "buffering" }); // an HTML5 `stalled` while the buffer still plays
+    play(2, 12);
+    expect(playing).toEqual([true]);
+
+    tracker.handle({ type: "buffering" });
+    advance(15_000);
+    expect(playing).toEqual([true, false]);
+    tracker.handle({ type: "time", position: 14 }); // the same position: not progress
+    expect(playing).toEqual([true, false]);
+    const end = play(14, 2); // no `buffered` from this player, but the playhead moves
+    expect(playing).toEqual([true, false, true]);
+    tracker.handle({ type: "pause", position: end });
+    expect(out.filter(([v]) => v === "video_segment").map(([, p]) => p)).toEqual([
+      { from: 0, to: 14, rate: 1 }, { from: 14.25, to: 16, rate: 1 },
+    ]);
+  });
+
+  it("a pause during a stall is still a pause, and buffering while paused is ignored", () => {
+    const { out, playing, tracker, advance, pending } = setupManual();
+    tracker.handle({ type: "buffering" }); // not playing: nothing to stop
+    expect(pending()).toBe(0);
+    tracker.handle({ type: "play", position: 3 });
+    tracker.handle({ type: "buffering" });
+    advance(10_000);
+    tracker.handle({ type: "pause", position: 3 });
+    expect(out).toEqual([["video_played", { position: 3, rate: 1 }], ["video_paused", { position: 3, rate: 1 }]]);
+    expect(playing).toEqual([true, false]); // told stopped once, not twice
+    expect(pending()).toBe(0);
+  });
+});
+
 describe("vimeo adapter", () => {
   function fakePlayer(state?: { paused: boolean; time: number; rate: number }) {
     const handlers = new Map<string, Set<(data: any) => void>>();
@@ -213,17 +324,20 @@ describe("vimeo adapter", () => {
     player.fire("timeupdate", { seconds: 1.25 });
     player.fire("seeked", { seconds: 7 });
     player.fire("playbackratechange", { playbackRate: 1.5 });
+    player.fire("bufferstart", undefined);
+    player.fire("bufferend", undefined);
     player.fire("pause", { seconds: 8 });
     player.fire("ended", { seconds: 10 });
     player.fire("timeupdate", {}); // no position: ignored
     expect(seen).toEqual([
       { type: "play", position: 1 }, { type: "time", position: 1.25 }, { type: "seeked", position: 7 },
-      { type: "rate", rate: 1.5 }, { type: "pause", position: 8 }, { type: "ended", position: 10 },
+      { type: "rate", rate: 1.5 }, { type: "buffering" }, { type: "buffered" },
+      { type: "pause", position: 8 }, { type: "ended", position: 10 },
     ]);
     stop();
     expect(player.count()).toBe(0);
     player.fire("play", { seconds: 1 });
-    expect(seen).toHaveLength(6);
+    expect(seen).toHaveLength(8);
   });
 
   it("reports where the player already is", async () => {

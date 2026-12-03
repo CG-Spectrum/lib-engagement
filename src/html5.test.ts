@@ -199,15 +199,66 @@ describe("html5 source", () => {
     await video.advance(10);
     expect(kinds()).toEqual([]);
     expect(seen.filter((e) => e.type === "time")).toEqual([]);
-    video.pause();
-    video.play(); // pressing play again, still muted: still not counted
-    await video.advance(2);
-    expect(kinds()).toEqual([]);
     video.setMuted(false);
     await video.advance(2);
     video.setMuted(true); // muting again later does not take it back
     video.pause();
-    expect(kinds()).toEqual([{ type: "play", position: 12 }, { type: "pause", position: 14 }]);
+    expect(kinds()).toEqual([{ type: "play", position: 10 }, { type: "pause", position: 12 }]);
+  });
+
+  it("a muted autoplay video played again after a pause is counted, sound or not", async () => {
+    const video = new FakeVideo();
+    video.autoplay = true;
+    video.muted = true;
+    const { kinds } = listen(video);
+    video.play();
+    await video.advance(10);
+    video.pause(); // the person stopped the silent demo ...
+    expect(kinds()).toEqual([]); // ... which was never counted, so no pause is sent
+    video.play(); // ... and started it again: they chose to watch it
+    await video.advance(3);
+    video.pause();
+    expect(kinds()).toEqual([{ type: "play", position: 10 }, { type: "pause", position: 13 }]);
+
+    // A new src is a new video: autoplay is held again until it is paused or unmuted.
+    video.changeSource();
+    video.play();
+    await video.advance(2);
+    expect(kinds()).toHaveLength(2);
+  });
+
+  it("the end of a muted autoplay loop is not a pause", async () => {
+    const video = new FakeVideo();
+    Object.assign(video, { autoplay: true, muted: true, duration: 5 });
+    const { kinds } = listen(video);
+    video.play();
+    await video.advance(5);
+    video.reachEnd(); // `pause` with `ended` true: the video ran out, nobody pressed anything
+    video.play();
+    await video.advance(2);
+    expect(kinds()).toEqual([]);
+  });
+
+  it("passes buffering on while counted, and only a `playing` that ends a wait", async () => {
+    const video = new FakeVideo();
+    const { kinds } = listen(video);
+    video.fire("waiting"); // not playing yet: nothing
+    video.play(); // fires `playing` too, with no wait before it: nothing extra
+    video.fire("waiting");
+    video.fire("stalled");
+    video.fire("playing");
+    video.fire("playing"); // a second one ends nothing
+    expect(kinds()).toEqual([
+      { type: "play", position: 0 }, { type: "buffering" }, { type: "buffering" }, { type: "buffered" },
+    ]);
+
+    const held = new FakeVideo();
+    Object.assign(held, { autoplay: true, muted: true });
+    const quiet = listen(held);
+    held.play();
+    held.fire("waiting");
+    held.fire("playing");
+    expect(quiet.kinds()).toEqual([]);
   });
 
   it("a muted autoplay video already playing starts held; countMutedAutoplay counts it", () => {
@@ -434,6 +485,70 @@ describe("html5 video through the emitter", () => {
     expect(verbs()[0]!.object_version).toBe("v9");
     handle.stop();
     expect(el.listeners()).toBe(0);
+  });
+
+  it("a stalled video stops counting as playing after 10 seconds, and counts again when it plays on", async () => {
+    const { emitter, sent, verbs } = setup();
+    const el = video();
+    trackHtml5Video(emitter, el);
+    el.play();
+    await el.advance(8);
+    el.fire("waiting"); // the network gives out: the playhead stops, `paused` stays false
+    await vi.advanceTimersByTimeAsync(10 * MIN);
+    await emitter.flush();
+    // 8 seconds played, 10 seconds waiting, then 60 seconds of "stopped within the window".
+    // Without the cap, ten minutes stuck would have sent 40 heartbeats saying playing.
+    const stuck = sent().filter((e) => e.verb === "active");
+    expect(stuck).toHaveLength(5);
+    expect(verbs().map((e) => [e.verb, e.payload])).toEqual([
+      ["video_played", { position: 0, rate: 1 }], ["video_segment", { from: 0, to: 8, rate: 1 }],
+    ]);
+
+    el.fire("playing"); // data again
+    await el.advance(20);
+    el.pause();
+    await emitter.flush();
+    expect(verbs().slice(2).map((e) => [e.verb, e.payload])).toEqual([
+      ["video_segment", { from: 8, to: 28, rate: 1 }], ["video_paused", { position: 28, rate: 1 }],
+    ]);
+    expect(sent().filter((e) => e.verb === "active").length).toBeGreaterThan(stuck.length);
+  });
+
+  it("a ref must be a UUID, from the attribute or the options; with none valid nothing is tracked", async () => {
+    const { emitter, verbs } = setup();
+    const els = [
+      video("lesson-7-intro"),
+      video("https://media.example.com/v/42"),
+      video(`${VIDEO_A}x`),
+      video(""),
+      video(VIDEO_A, "bad version!"),
+    ];
+    for (const el of els) {
+      trackHtml5Video(emitter, el);
+      expect(el.listeners()).toBe(1); // only the `emptied` watch, waiting for a new src and attribute
+    }
+    const passed = new FakeVideo();
+    trackHtml5Video(emitter, passed, { ref: "video-42" });
+    expect(passed.listeners()).toBe(1);
+    const shadowed = video(VIDEO_A); // a bad ref passed in is not rescued by a good attribute
+    trackHtml5Video(emitter, shadowed, { ref: "video-42" });
+    for (const el of [...els, passed, shadowed]) {
+      el.play();
+      await el.advance(2);
+      el.pause();
+    }
+    await emitter.flush();
+    expect(verbs()).toEqual([]);
+    expect(emitter.stats().invalid).toEqual({});
+
+    // A good attribute arriving with a new src is picked up.
+    const later = els[0]!;
+    later.changeSource({ "data-cgsi-video": VIDEO_B });
+    later.play();
+    await later.advance(1);
+    later.pause();
+    await emitter.flush();
+    expect(verbs(VIDEO_B).map((e) => e.verb)).toEqual(["video_played", "video_segment", "video_paused"]);
   });
 
   it("tracks nothing with no ref, and nothing when the emitter is off", () => {

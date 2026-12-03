@@ -247,11 +247,25 @@ It emits `video_played`, `video_paused`, `video_ended`, `video_seeked`, `video_r
   so a seek cannot stretch a segment across seconds that were skipped.
 - The end of a video is sent as `video_ended` at its last second, after the
   segment that reached it. A pause is `video_paused`.
+- **Buffering is capped.** A player waiting for data (HTML5 `waiting` or
+  `stalled`, Vimeo `bufferstart`) is still playing to the person, but nothing
+  is being watched. After 10 seconds of waiting with no progress the open
+  segment closes and the heartbeat stops saying `playing`, with no verb.
+  It counts again when the player has data (HTML5 `playing`, Vimeo
+  `bufferend`) or the playhead moves on. A pause during the wait is still
+  sent as `video_paused`. So a stalled video never inflates active time, and
+  active time from video stays a lower bound (up to 10 seconds per stall).
 - **A video playing in a hidden tab is not recorded** by default: the segment
   closes when the tab is hidden and a new one opens when it is seen again.
   `recordHiddenPlayback: true` keeps recording (a lecture listened to in a
   background tab). Which is right is a judgement about what "watched" means,
   and the owner has not ruled.
+
+**Reporting rule: whether a video was watched comes from segment coverage**,
+the union of `video_segment` ranges against the video's length, never from
+`video_ended` alone. A seek to the last second sends `video_ended`, and a
+`loop` video sends no `video_ended` at all (it is sent as a seek to 0, see
+below). Coverage is right for both.
 
 A source can also say a video **stopped** without anyone pressing pause (the
 player left the page, or its video was replaced). That closes the open segment
@@ -276,7 +290,11 @@ clips.forEach((clip) => clip.stop());
 
 `trackHtml5Video(emitter, element, { ref, version })` takes the ref from the
 options or, failing that, from `data-cgsi-video` and `data-cgsi-video-version`.
-With neither it tracks nothing. `html5Source(element)` is the bare source, for
+**The ref must be a UUID** (the video's lineage id), the same check the
+emitter makes on every object ref; a version must have the shape the store
+accepts. With no valid ref it tracks nothing: a slug, a URL or a typo is not
+sent, not even to be refused. A ref passed in that is not valid is not
+replaced by the attribute. `html5Source(element)` is the bare source, for
 `emitter.trackVideo(html5Source(element), { ref })`, like `vimeoSource`.
 
 | The element fires | Sent to the tracker | Verb |
@@ -291,14 +309,22 @@ With neither it tracks nothing. `html5Source(element)` is the bare source, for
 - **The URL is never read.** Not `src`, `currentSrc`, `poster` or a `<source>`.
   The video is named only by its lineage id. There is a test that fails if the
   adapter touches any of them.
-- **Active time.** While it plays the heartbeat's `playing` flag is set, with
-  no cap, exactly as for Vimeo. A hidden tab is handled by the emitter, the
+- **Active time.** While it plays the heartbeat's `playing` flag is set,
+  exactly as for Vimeo, until it has waited 10 seconds for data (above). A hidden tab is handled by the emitter, the
   same for both: the segment closes and no heartbeat is sent.
 - **Muted autoplay** (the `autoplay` attribute, muted or at volume 0) is not
-  counted until the sound is turned on: a muted loop playing beside the text
-  is not watching. Pressing play again while muted does not count either.
-  `countMutedAutoplay: true` counts it from the start. This is a default the
-  owner has not ruled on.
+  counted by default: a muted loop playing beside the text is not watching.
+  It is counted from the moment the sound is turned on, **or from a play that
+  follows a pause**: someone who pauses a silent demo and plays it again has
+  chosen to watch it. The video running out (`pause` with `ended` true) is
+  not a pause. `countMutedAutoplay: true` counts it from the start.
+  - **Content rule:** instructional video is not published as muted autoplay.
+    Where a lesson does need it (a silent screen capture meant to play on
+    arrival), the host sets `countMutedAutoplay: true` for that video, not
+    for the page.
+  - Some mobile browsers pause a muted autoplay video scrolled out of view and
+    play it again when it comes back. That pause looks like a person's, so
+    such a video may be counted from its return.
 - **Taken out of the page.** The browser pauses it; that is sent as stopped,
   not as a pause. A check every 5 seconds while playing (`watchMs`) catches a
   removal that fires nothing, so a removed player cannot hold `playing` on.
@@ -308,9 +334,12 @@ With neither it tracks nothing. `html5Source(element)` is the bare source, for
   the old video, so tracking stops: call `trackHtml5Video` again.
 - **Several videos** on a page are tracked apart, each against its own ref.
   Active time counts while any of them plays.
-- A `loop` video going back to the start is sent as a seek to 0.
-- Buffering keeps the video playing, as with Vimeo. A stalled player sends no
-  segment, but its heartbeat still says `playing`.
+- A `loop` video going back to the start is sent as a seek to 0, not as an
+  end. Its completion comes from segment coverage (the reporting rule above),
+  never from `video_ended`.
+- Buffering: `waiting` and `stalled` are passed on as buffering, and a
+  `playing` that ends a wait as data again. The 10-second cap is the
+  tracker's, the same as for Vimeo.
 
 ### Vimeo
 
