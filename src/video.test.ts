@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { systemClock, type Clock } from "./clock";
+import { systemClock } from "./clock";
+import { manualClock } from "./testing";
 import { createVideoTracker, type VideoTracker } from "./video";
 import { vimeoSource, type VimeoPlayerLike } from "./vimeo";
 
@@ -191,30 +192,6 @@ describe("video tracker", () => {
 });
 
 describe("buffering", () => {
-  /** A hand-driven clock: no real or fake timers, so nothing here depends on the runtime's. */
-  function manualClock() {
-    let t = 0;
-    let next = 1;
-    const timers = new Map<number, { at: number; fn: () => void }>();
-    const clock: Clock = {
-      now: () => t,
-      mono: () => t,
-      setTimeout: (fn, ms) => { const id = next++; timers.set(id, { at: t + ms, fn }); return id; },
-      clearTimeout: (id) => { timers.delete(id as number); },
-    };
-    const advance = (ms: number): void => {
-      const end = t + ms;
-      for (;;) {
-        const due = [...timers.entries()].filter(([, x]) => x.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
-        if (!due) break;
-        timers.delete(due[0]);
-        t = due[1].at;
-        due[1].fn();
-      }
-      t = end;
-    };
-    return { clock, advance, pending: () => timers.size };
-  }
   function setupManual() {
     const { clock, advance, pending } = manualClock();
     const out: [string, Record<string, unknown>][] = [];
