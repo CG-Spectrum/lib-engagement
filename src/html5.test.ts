@@ -1,12 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VERBS, type WireEvent } from "./contract";
-import { createEmitter, type EmitterOptions } from "./emitter";
+import { createEmitter, type Emitter, type EmitterOptions } from "./emitter";
 import { HTML5_EVENTS, html5Source, trackHtml5Video, type Html5SourceOptions } from "./html5";
-import { fakeSend } from "./testing";
+import { fakeSend, manualClock } from "./testing";
 import type { PlayerEvent } from "./video";
 
+/** Every emitter a test makes, stopped after it so no timer outlives its test. */
+const emitters: Emitter[] = [];
 beforeEach(() => vi.useFakeTimers());
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  for (const e of emitters.splice(0)) e.stop();
+  vi.clearAllTimers();
+  vi.useRealTimers();
+});
+
+/** Lets settled promises run. Microtasks only: no timer, real or fake. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+}
 
 const S = 1000;
 const MIN = 60 * S;
@@ -79,6 +90,20 @@ class FakeVideo extends EventTarget {
   async advance(seconds: number): Promise<void> {
     for (let i = 0; i < seconds * 4; i++) {
       await vi.advanceTimersByTimeAsync(250);
+      if (this.paused) continue;
+      this.currentTime = Math.min(this.duration, this.currentTime + 0.25 * this.playbackRate);
+      this.fire("timeupdate");
+    }
+  }
+  /**
+   * As `advance`, but time moves with `tick` and nothing waits on a timer:
+   * once a simulated second it only lets settled promises (a finished send)
+   * run.
+   */
+  async playFor(seconds: number, tick: (ms: number) => void): Promise<void> {
+    for (let i = 0; i < seconds * 4; i++) {
+      tick(250);
+      if (i % 4 === 3) await settle();
       if (this.paused) continue;
       this.currentTime = Math.min(this.duration, this.currentTime + 0.25 * this.playbackRate);
       this.fire("timeupdate");
@@ -320,6 +345,7 @@ describe("html5 video through the emitter", () => {
   function setup(extra: Partial<EmitterOptions> = {}) {
     const { send, calls } = fakeSend();
     const emitter = createEmitter({ path: "/api/engagement", surface: "lessons", send, ...extra });
+    emitters.push(emitter);
     const sent = (): WireEvent[] => calls.flatMap((c) => c.events);
     const verbs = (ref?: string) => sent().filter((e) => e.verb.startsWith("video_") && (!ref || e.object_ref === ref));
     emitter.startView(lesson);
@@ -359,13 +385,23 @@ describe("html5 video through the emitter", () => {
   });
 
   it("marks playing for the heartbeat while it plays, with no input, uncapped", async () => {
-    const { emitter, sent } = setup();
+    // 45 minutes is 10,800 playhead reports. Driven by the emitter's own clock,
+    // advanced by hand with no waiting, so it takes the same short time under
+    // any load and leaves no timer running. The adapter's in-page check is on
+    // the runtime's timers, faked here and moved on in step.
+    const { clock, advance } = manualClock();
+    const tick = (ms: number): void => {
+      advance(ms);
+      vi.advanceTimersByTime(ms);
+    };
+    const { emitter, sent } = setup({ clock });
     const el = video();
     trackHtml5Video(emitter, el);
     el.play();
-    await el.advance(45 * 60);
+    await el.playFor(45 * 60, tick);
     el.pause();
-    await vi.advanceTimersByTimeAsync(5 * MIN);
+    tick(5 * MIN);
+    await settle();
     await emitter.flush();
     const beats = sent().filter((e) => e.verb === "active");
     // 45 minutes of playback, then 60 seconds of "stopped playing within the window".

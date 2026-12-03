@@ -274,7 +274,8 @@ and sends no verb.
 ### HTML5 `<video>`
 
 ```html
-<video src="..." data-cgsi-video="video_lineage_id" data-cgsi-video-version="v2" controls></video>
+<!-- data-cgsi-video is the video's lineage id, a UUID; anything else is not tracked -->
+<video src="..." data-cgsi-video="3f2b8c1e-7a4d-4e9b-9c61-2d5e8a0f4b17" data-cgsi-video-version="v2" controls></video>
 ```
 
 ```ts
