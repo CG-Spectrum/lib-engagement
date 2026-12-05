@@ -190,6 +190,14 @@ export async function forwardEvents(request: Request, options: ForwardOptions): 
 //
 // ⛔ Search words are the one place the record holds what a student wrote.
 // They belong to the detailed trail and are never copied into a summary.
+//
+// The store keeps the words apart from the event, and the aim is that a row of
+// words cannot be matched back to the person's event. So the event carries
+// nothing that fingerprints the words: no length, and the result count only
+// as a coarse band ("0", "1-5", "6+"). And words that look like they hold an
+// identifier (an `@`, or a run of six or more digits: an email address, a
+// student or phone number) are not recorded at all. The event still says a
+// search happened.
 
 export interface SearchedInput {
   /** The words searched. */
@@ -207,8 +215,45 @@ export interface SearchedEvent {
   occurred_at: string;
   verb: "searched";
   view_id?: string;
-  payload: { query: string; query_length: number; result_count: number };
+  /** `query` is absent when the words look like they hold an identifier. */
+  payload: { query?: string; result_band: ResultBand };
   contract_version: string;
+}
+
+/** The result count, banded so that it cannot single out one search. */
+export const RESULT_BANDS = ["0", "1-5", "6+"] as const;
+export type ResultBand = (typeof RESULT_BANDS)[number];
+
+export function bandResultCount(count: number): ResultBand {
+  const n = Math.max(0, Math.trunc(Number(count) || 0));
+  return n === 0 ? "0" : n <= 5 ? "1-5" : "6+";
+}
+
+/** An at sign in any of its forms: `@`, full-width `＠` (U+FF20), small `﹫` (U+FE6B). */
+const AT_SIGN = /[@＠﹫]/;
+/** Six or more digits, any script's, allowing one space, dot or hyphen between each. */
+const DIGIT_RUN = /\p{Nd}(?:[ .\-]?\p{Nd}){5,}/u;
+
+/**
+ * Whether the words may be recorded at all: not if they contain an at sign
+ * (an email address or handle) or six or more digits in a row, allowing one
+ * space, dot or hyphen between each (a student, phone or card number, written
+ * `0412 345 678` or `12.34.56` as readily as run together).
+ *
+ * The words are checked after NFKC normalisation (so full-width and other
+ * compatibility forms of digits and at signs count), with control characters
+ * turned to spaces and every run of whitespace taken as one space (so a tab or
+ * a double space cannot split a number in two). They are checked before any
+ * cut, so a cut cannot hide a run.
+ *
+ * This is the first filter, not the only one. The store checks what it
+ * receives with its own rule and is the backstop: it may drop words this lets
+ * through. Do not read this as a promise that the two always agree.
+ */
+export function searchTextRecordable(query: string): boolean {
+  if (AT_SIGN.test(query)) return false;
+  const seen = query.normalize("NFKC").replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ");
+  return !AT_SIGN.test(seen) && !DIGIT_RUN.test(seen);
 }
 
 /**
@@ -226,9 +271,8 @@ export function buildSearchedEvent(input: SearchedInput, uuid: () => string = ra
     occurred_at: new Date(input.occurredAt ?? Date.now()).toISOString(),
     verb: "searched",
     payload: {
-      query: capSearchText(query),
-      query_length: Array.from(query).length, // the full length, before the cut
-      result_count: Math.max(0, Math.trunc(Number(input.resultCount) || 0)),
+      ...(searchTextRecordable(query) ? { query: capSearchText(query) } : {}),
+      result_band: bandResultCount(input.resultCount),
     },
     contract_version: CONTRACT_VERSION,
   };

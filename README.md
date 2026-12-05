@@ -16,7 +16,7 @@ Public, installed from a release tag, like `@cgsi/session`. No registry and no
 token. In the app's `package.json`:
 
 ```
-"@cgsi/engagement": "https://github.com/CG-Spectrum/lib-engagement/archive/refs/tags/v0.3.0.tar.gz"
+"@cgsi/engagement": "https://github.com/CG-Spectrum/lib-engagement/archive/refs/tags/v0.4.0.tar.gz"
 ```
 
 - Always a **tag**, never a branch. Commit the lockfile: it holds the
@@ -356,9 +356,34 @@ tested in a real page on a real embed before any report relies on video data.
 `searched` carries the words searched, and **only a service may record it**:
 a browser cannot send the verb. So the emitter has no search call. The service
 that runs the search writes the event itself. `buildSearchedEvent` in
-`@cgsi/engagement/server` builds that event to the contract (words cut to 200
-characters, control characters replaced, the full length kept beside them) so
-every service does it the same way. It sends nothing.
+`@cgsi/engagement/server` builds that event to the contract so every service
+does it the same way. It sends nothing.
+
+The payload is `query` and `result_band`, and nothing else:
+
+- **`query`**: the words, cut to 200 characters, control characters replaced
+  by spaces. **Left out entirely** when the words contain an at sign (`@`,
+  `＠` or `﹫`) or six or more digits in a row, allowing one space, dot or
+  hyphen between each (an email address, a student, phone or card number,
+  run together or written `0412 345 678`). The check runs on the NFKC form of
+  the words, with control characters as spaces and any run of whitespace as
+  one space, and before the cut. The event is still sent, so the search is
+  still counted.
+
+  This is the first filter, so the words never leave the service. **The store
+  is the backstop**: it checks what it receives with its own rule and may drop
+  words this lets through. Do not rely on the two agreeing exactly.
+- **`result_band`**: the number of results as `"0"`, `"1-5"` or `"6+"`
+  (`bandResultCount`). Never the exact count.
+- **No length.** `query_length` is gone.
+
+Why: the store keeps the words apart from the person's event, and that only
+holds if the event carries nothing that fingerprints the words. An exact
+length and an exact result count, on the same day and object, could match a
+row of words back to its event and so to the person.
+
+⚠️ **The store must agree.** A store that still requires `query_length` and an
+integer `result_count` refuses these events. Deploy the store's change first.
 
 ## Off switches
 
